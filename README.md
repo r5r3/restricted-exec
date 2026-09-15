@@ -50,6 +50,8 @@ restricted-exec [OPTIONS] -- COMMAND [ARGS]...
 
 - `--ro PATH`: Allow read-only access to PATH. This grants Landlock ReadFile and ReadDir access rights, permitting the process to read file contents and directory listings but not modify anything.
 
+- `--list DIR`: Allow listing directories beneath DIR, and nothing else. This grants only the Landlock ReadDir access right: the process can open and list every directory beneath DIR, but cannot read, write, create or execute any file there. Entries can still be stat'ed (owner, mode, size), since Landlock does not restrict `stat`. DIR must be a directory; a file is refused before anything runs. Suited to a browser that must see a tree without being able to read it.
+
 - `--rox PATH`: Allow read+execute access to PATH. Grants ReadFile, ReadDir, and Execute access rights. Suitable for directories containing executables or libraries that need to be both read and executed.
 
 - `--rw PATH`: Allow read+write access to PATH. Grants read access plus write permissions (WriteFile access right). Allows modifying files and creating new files in directories.
@@ -102,6 +104,13 @@ restricted-exec [OPTIONS] -- COMMAND [ARGS]...
 ```bash
 # Allow only /tmp read-write and execute a command
 restricted-exec --rw /tmp -- ls /tmp
+```
+
+### Listing Without Reading
+
+```bash
+# List /scratch and everything beneath it; `cat /scratch/any/file` is refused
+restricted-exec --list /scratch --resolve-libs -- ls -l /scratch
 ```
 
 ### Run as Different User

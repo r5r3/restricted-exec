@@ -118,6 +118,13 @@ struct Args {
     #[arg(long, value_name = "PATH", action = ArgAction::Append)]
     ro: Vec<PathBuf>,
 
+    /// Listing-only directories (repeatable): the directories beneath each may
+    /// be opened and listed, and no file there read, written or executed. An
+    /// entry can still be stat'ed, which Landlock does not restrict. Each must be
+    /// a directory.
+    #[arg(long, value_name = "DIR", action = ArgAction::Append)]
+    list: Vec<PathBuf>,
+
     /// Read + execute paths (repeatable).
     #[arg(long, value_name = "PATH", action = ArgAction::Append)]
     rox: Vec<PathBuf>,
@@ -230,6 +237,7 @@ fn landlock_requested(args: &Args) -> bool {
     // Only enable Landlock if the user provided any path restriction inputs.
     // (If you later add more allowlist-related flags, include them here.)
     !args.ro.is_empty()
+        || !args.list.is_empty()
         || !args.rox.is_empty()
         || !args.rw.is_empty()
         || !args.rwx.is_empty()
@@ -325,6 +333,9 @@ fn run(args: Args) -> Result<()> {
         // User-specified rules must exist.
         for p in args.ro.clone() {
             add_allow_path(&mut allow, p, access_ro, true)?;
+        }
+        for p in args.list.clone() {
+            add_list_path(&mut allow, p)?;
         }
         for p in args.rox.clone() {
             add_allow_path(&mut allow, p, access_rox, true)?;
@@ -599,6 +610,24 @@ fn add_allow_path(
     // Add the path itself (merged).
     merge_allow(map, p, access);
     Ok(())
+}
+
+/// What `--list` grants: opening and listing directories, and nothing that
+/// reads, writes or executes a file.
+fn access_list() -> BitFlags<AccessFs> {
+    make_bitflags!(AccessFs::{ ReadDir })
+}
+
+/// A `--list` directory. Anything else is refused here: listing means nothing on
+/// a file, and one would otherwise fail only when its rule is built, as a rule
+/// with no rights.
+fn add_list_path(map: &mut BTreeMap<PathBuf, BitFlags<AccessFs>>, path: PathBuf) -> Result<()> {
+    let meta = std::fs::metadata(&path)
+        .with_context(|| format!("path does not exist: {}", path.display()))?;
+    if !meta.is_dir() {
+        bail!("--list needs a directory, and {} is not one", path.display());
+    }
+    add_allow_path(map, path, access_list(), true)
 }
 
 fn add_allow_nss(
@@ -1283,4 +1312,38 @@ fn install_personality_block(filter: &mut ScmpFilterContext, deny: ScmpAction) -
 
     tracing::debug!(syscall = "personality", "seccomp: blocked personality(arg0 != 0) (EPERM)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_is_a_repeatable_path_flag_that_turns_landlock_on() {
+        let args =
+            Args::try_parse_from(["restricted-exec", "--list", "/a", "--list", "/b", "--", "true"])
+                .unwrap();
+        assert_eq!(args.list, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(landlock_requested(&args));
+    }
+
+    #[test]
+    fn list_grants_listing_directories_and_nothing_else() {
+        assert_eq!(access_list(), AccessFs::ReadDir);
+        let file_rights = AccessFs::from_file(ABI::V6);
+        assert!((access_list() & file_rights).is_empty(), "no right a file rule could carry");
+    }
+
+    #[test]
+    fn a_file_given_to_list_is_refused() {
+        let mut allow = BTreeMap::new();
+        let file = std::env::current_exe().unwrap();
+        let refused = add_list_path(&mut allow, file).unwrap_err().to_string();
+        assert!(refused.contains("--list needs a directory"), "{refused}");
+        assert!(allow.is_empty());
+
+        let dir = std::env::temp_dir();
+        add_list_path(&mut allow, dir.clone()).unwrap();
+        assert_eq!(allow.get(&normalize_path(&dir)), Some(&access_list()));
+    }
 }
