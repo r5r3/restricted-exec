@@ -1,7 +1,11 @@
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::{CStr, CString, OsString},
-    os::unix::ffi::{OsStrExt, OsStringExt},
+    io,
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -136,6 +140,22 @@ struct Args {
     /// Read + write + execute paths (repeatable).
     #[arg(long, value_name = "PATH", action = ArgAction::Append)]
     rwx: Vec<PathBuf>,
+
+    /// Require a path to be owned by a uid before it is granted (repeatable):
+    /// `--owner UID:PATH`.
+    ///
+    /// The check is one `fstat` on the very descriptor the Landlock rule is
+    /// built from, after every symbolic link on the way has been followed. So a
+    /// directory that has since been replaced by a link to somebody else's is
+    /// refused its rule — the caller granted the directory it checked, not
+    /// whatever now stands in its place.
+    ///
+    /// A mismatch drops **that one path** and nothing else, logged at warn: the
+    /// other paths were each granted on their own terms, and one of them
+    /// changing underneath must not take them with it. A path named here with no
+    /// rule of its own is a mistake in the call and is reported as one.
+    #[arg(long, value_name = "UID:PATH", action = ArgAction::Append)]
+    owner: Vec<String>,
 
     /// Add a small set of common runtime paths for dynamically linked executables.
     #[arg(long)]
@@ -277,6 +297,10 @@ fn run(args: Args) -> Result<()> {
     debug!(cmd = %cmd_path.display(), argc = cmd_argv.len(), "resolved command");
 
     let do_landlock = landlock_requested(&args);
+    if !do_landlock && !args.owner.is_empty() {
+        // `--owner` qualifies a rule; on its own it grants and checks nothing.
+        warn!("--owner was given with no path rule to qualify, and Landlock is not enabled");
+    }
 
     // --- Privilege drop (early) ---
     //
@@ -401,6 +425,21 @@ fn run(args: Args) -> Result<()> {
             add_allow_nss(&mut allow, access_ro).context("failed to add NSS allowlist")?;
         }
 
+        // The paths whose owner is rechecked as the ruleset is built (§7.3 of
+        // the self-service bucket design): a registration proved who owned a
+        // directory once, and the document then outlives the filesystem state it
+        // described, so the proof is repeated every time a worker starts.
+        // Resolved after the privilege drop, like every other path here.
+        let owners = owner_map(&args.owner).context("failed to read --owner")?;
+        for path in owners.keys() {
+            if !allow.contains_key(path) {
+                warn!(
+                    path = %path.display(),
+                    "--owner names a path no rule grants; nothing here checks it"
+                );
+            }
+        }
+
         if matches!(args.log_level, LogLevel::Debug) {
             debug_dump_allowlist(&allow);
         }
@@ -408,6 +447,7 @@ fn run(args: Args) -> Result<()> {
         // Enforce Landlock *only* when requested.
         tracing::info!(
             entries = allow.len(),
+            owner_checked = owners.len(),
             connect_ports = args.net_allow_port.len(),
             bind_ports = args.net_allow_bind.len(),
             deny_connect = args.net_deny_connect,
@@ -418,6 +458,7 @@ fn run(args: Args) -> Result<()> {
         let status = enforce_landlock(
             abi,
             &allow,
+            &owners,
             &args.net_allow_port,
             &args.net_allow_bind,
             args.net_deny_connect,
@@ -592,6 +633,34 @@ fn normalize_path(p: &Path) -> PathBuf {
     }
 }
 
+/// `--owner UID:PATH` as a map from the path a rule is keyed by to the uid that
+/// path must belong to.
+///
+/// Keyed with [`normalize_path`], exactly as the allow-list is, so the two meet:
+/// a path and a link to it are one entry, and a directory replaced by a link is
+/// keyed by what the link leads to — which is also what the kernel would
+/// enforce on, and what the check then refuses.
+fn owner_map(specs: &[String]) -> Result<BTreeMap<PathBuf, u32>> {
+    let mut out: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    for spec in specs {
+        let (uid, path) = spec
+            .split_once(':')
+            .ok_or_else(|| anyhow!("--owner {spec:?} is not UID:PATH"))?;
+        let parsed: u32 =
+            uid.parse().with_context(|| format!("--owner {spec:?}: {uid:?} is not a uid"))?;
+        if path.is_empty() {
+            bail!("--owner {spec:?} names no path");
+        }
+        let path = normalize_path(Path::new(path));
+        if let Some(previous) = out.insert(path.clone(), parsed)
+            && previous != parsed
+        {
+            bail!("--owner names {} as both uid {previous} and uid {parsed}", path.display());
+        }
+    }
+    Ok(out)
+}
+
 fn add_allow_path(
     map: &mut BTreeMap<PathBuf, BitFlags<AccessFs>>,
     path: PathBuf,
@@ -697,6 +766,12 @@ fn add_allow_nss(
     Ok(())
 }
 
+fn fstat(fd: BorrowedFd) -> io::Result<libc::stat64> {
+    let mut st: libc::stat64 = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::fstat64(fd.as_raw_fd(), &mut st) };
+    if rc == 0 { Ok(st) } else { Err(io::Error::last_os_error()) }
+}
+
 fn debug_dump_allowlist(allow: &BTreeMap<PathBuf, BitFlags<AccessFs>>) {
     debug!(entries = allow.len(), "allowed paths");
     for (p, a) in allow.iter() {
@@ -707,6 +782,7 @@ fn debug_dump_allowlist(allow: &BTreeMap<PathBuf, BitFlags<AccessFs>>) {
 fn enforce_landlock(
     abi: ABI,
     allow_fs: &BTreeMap<PathBuf, BitFlags<AccessFs>>,
+    owners: &BTreeMap<PathBuf, u32>,
     allow_connect_tcp_ports: &[u16],
     allow_bind_tcp_ports: &[u16],
     deny_connect: bool,
@@ -755,9 +831,13 @@ fn enforce_landlock(
     // FS allow rules
     if !allow_fs.is_empty() {
         for (p, a) in allow_fs.iter() {
-            let rule = build_path_rule(p, *a, abi)
+            let rule = build_path_rule(p, *a, abi, owners.get(p).copied())
                 .with_context(|| format!("failed to build rule for {}", p.display()))?;
-            created = created.add_rule(rule)?;
+            // `None` is a path whose owner check failed: dropped, with the
+            // warning already logged, and the rest of the ruleset unaffected.
+            if let Some(rule) = rule {
+                created = created.add_rule(rule)?;
+            }
         }
     }
 
@@ -777,17 +857,44 @@ fn enforce_landlock(
     Ok(status)
 }
 
+/// The rule for one path, or `None` when `owner` says the path is no longer the
+/// one the caller meant to grant.
+///
+/// Everything here is decided on **one descriptor**: `PathFd` opens the path
+/// once (`O_PATH | O_CLOEXEC`), that descriptor answers whether this is a
+/// directory and who owns it, and the same descriptor becomes the rule. A path
+/// re-resolved between the check and the rule would be the race the check exists
+/// to close.
 fn build_path_rule(
     path: &Path,
     access: BitFlags<AccessFs>,
     abi: ABI,
-) -> Result<PathBeneath<PathFd>> {
-    let meta = std::fs::metadata(path)?;
+    owner: Option<u32>,
+) -> Result<Option<PathBeneath<PathFd>>> {
+    // PathFd opens with O_PATH | O_CLOEXEC.
+    let fd = PathFd::new(path)?;
+    let st = fstat(fd.as_fd()).with_context(|| format!("fstat {}", path.display()))?;
+
+    if let Some(owner) = owner
+        && st.st_uid != owner
+    {
+        // Not an error: the other paths stand, and the caller is told which one
+        // went and why. The attack this refuses is re-export — a registered
+        // directory swapped for a link to somebody else's, whose target the
+        // kernel would otherwise happily build the rule on.
+        warn!(
+            path = %path.display(),
+            required_uid = owner,
+            uid = st.st_uid,
+            "path is not owned by the uid its rule requires; dropping it from the ruleset"
+        );
+        return Ok(None);
+    }
 
     // If the path is not a directory, keep only file-legal rights.
     // AccessFs::from_file() is designed exactly for this.
     let mut allowed = access;
-    if !meta.is_dir() {
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
         allowed &= AccessFs::from_file(abi);
     }
 
@@ -795,9 +902,7 @@ fn build_path_rule(
         bail!("no applicable Landlock rights for {}", path.display());
     }
 
-    // PathFd opens with O_PATH | O_CLOEXEC.
-    let fd = PathFd::new(path)?;
-    Ok(PathBeneath::new(fd, allowed))
+    Ok(Some(PathBeneath::new(fd, allowed)))
 }
 
 fn resolve_command(cmd: &[OsString]) -> Result<(PathBuf, Vec<OsString>)> {
@@ -1332,6 +1437,48 @@ mod tests {
         assert_eq!(access_list(), AccessFs::ReadDir);
         let file_rights = AccessFs::from_file(ABI::V6);
         assert!((access_list() & file_rights).is_empty(), "no right a file rule could carry");
+    }
+
+    #[test]
+    fn owner_is_a_uid_and_a_path_and_nothing_else() {
+        let path = "/definitely/not/here";
+        let key = normalize_path(Path::new(path));
+        assert_eq!(owner_map(&[format!("1000:{path}")]).unwrap().get(&key), Some(&1000));
+
+        // The same pair twice says the same thing; two uids for one path do not.
+        owner_map(&[format!("7:{path}"), format!("7:{path}")]).unwrap();
+        let clash = owner_map(&[format!("7:{path}"), format!("8:{path}")]).unwrap_err().to_string();
+        assert!(clash.contains("both uid 7 and uid 8"), "{clash}");
+
+        for spec in [path.to_string(), format!("nobody:{path}"), "7:".to_string()] {
+            assert!(owner_map(std::slice::from_ref(&spec)).is_err(), "{spec:?} is not UID:PATH");
+        }
+    }
+
+    #[test]
+    fn a_rule_is_dropped_when_the_path_is_not_the_uids_it_requires() {
+        let dir = std::env::temp_dir()
+            .join(format!("restricted-exec-owner-{}", unsafe { libc::getpid() }));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine = unsafe { libc::getuid() };
+        let access = make_bitflags!(AccessFs::{ ReadFile | ReadDir });
+
+        // Ours: the rule stands, and it is the fd that was checked.
+        assert!(build_path_rule(&dir, access, ABI::V6, Some(mine)).unwrap().is_some());
+        // Not ours, as far as the caller's requirement is concerned: dropped
+        // rather than fatal, so the other paths of the same call stand (§7.3).
+        assert!(build_path_rule(&dir, access, ABI::V6, Some(mine + 1)).unwrap().is_none());
+        // No requirement: unchanged.
+        assert!(build_path_rule(&dir, access, ABI::V6, None).unwrap().is_some());
+
+        // A file keeps only file-legal rights, decided from the same fstat.
+        let file = dir.join("f");
+        std::fs::write(&file, b".").unwrap();
+        let rule = build_path_rule(&file, access, ABI::V6, Some(mine)).unwrap();
+        assert!(rule.is_some());
+        assert!(build_path_rule(&file, access, ABI::V6, Some(mine + 1)).unwrap().is_none());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
