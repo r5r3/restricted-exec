@@ -3,7 +3,7 @@ use std::{
     ffi::{CStr, CString, OsString},
     io,
     os::{
-        fd::{AsFd, AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::ffi::{OsStrExt, OsStringExt},
     },
     path::{Path, PathBuf},
@@ -157,6 +157,20 @@ struct Args {
     #[arg(long, value_name = "UID:PATH", action = ArgAction::Append)]
     owner: Vec<String>,
 
+    /// Read-only: a directory below another one (repeatable). `UID` must own
+    /// `DIR`, as with `--owner`; `SUB` is a path below it and may belong to
+    /// anybody.
+    ///
+    /// The rule is for the directory that is found, and only if it is below
+    /// `DIR` once every symbolic link on the way has been followed. Otherwise,
+    /// and if there is none, that is logged and nothing is granted.
+    #[arg(long, value_names = ["UID", "DIR", "SUB"], num_args = 3, action = ArgAction::Append)]
+    ro_beneath: Vec<OsString>,
+
+    /// With `--ro-beneath`: no symbolic link between `DIR` and what is below it.
+    #[arg(long)]
+    beneath_no_links: bool,
+
     /// Add a small set of common runtime paths for dynamically linked executables.
     #[arg(long)]
     default_libs: bool,
@@ -258,6 +272,7 @@ fn landlock_requested(args: &Args) -> bool {
     // (If you later add more allowlist-related flags, include them here.)
     !args.ro.is_empty()
         || !args.list.is_empty()
+        || !args.ro_beneath.is_empty()
         || !args.rox.is_empty()
         || !args.rw.is_empty()
         || !args.rwx.is_empty()
@@ -440,6 +455,11 @@ fn run(args: Args) -> Result<()> {
             }
         }
 
+        let mut beneath = Vec::new();
+        for spec in args.ro_beneath.chunks_exact(3) {
+            beneath.extend(open_beneath(spec, args.beneath_no_links)?);
+        }
+
         if matches!(args.log_level, LogLevel::Debug) {
             debug_dump_allowlist(&allow);
         }
@@ -459,6 +479,7 @@ fn run(args: Args) -> Result<()> {
             abi,
             &allow,
             &owners,
+            beneath.into_iter().map(|dir| PathBeneath::new(dir, access_ro)).collect(),
             &args.net_allow_port,
             &args.net_allow_bind,
             args.net_deny_connect,
@@ -783,6 +804,7 @@ fn enforce_landlock(
     abi: ABI,
     allow_fs: &BTreeMap<PathBuf, BitFlags<AccessFs>>,
     owners: &BTreeMap<PathBuf, u32>,
+    beneath: Vec<PathBeneath<OwnedFd>>,
     allow_connect_tcp_ports: &[u16],
     allow_bind_tcp_ports: &[u16],
     deny_connect: bool,
@@ -841,6 +863,10 @@ fn enforce_landlock(
         }
     }
 
+    for rule in beneath {
+        created = created.add_rule(rule)?;
+    }
+
     // TCP connect allow rules
     for port in allow_connect_tcp_ports {
         debug!("allowing TCP connect to port {port}");
@@ -855,6 +881,60 @@ fn enforce_landlock(
 
     let status = created.restrict_self().context("restrict_self failed")?;
     Ok(status)
+}
+
+/// What `--ro-beneath UID DIR SUB` grants, open: `None`, with a warning, if
+/// `DIR` is not `UID`'s or `SUB` does not lead to a directory below it.
+fn open_beneath(spec: &[OsString], no_links: bool) -> Result<Option<OwnedFd>> {
+    let [uid, dir, sub] = spec else { bail!("--ro-beneath takes UID DIR SUB") };
+    let uid: u32 = uid
+        .to_str()
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(|| anyhow!("--ro-beneath: {uid:?} is not a uid"))?;
+    let (dir, sub) = (Path::new(dir), Path::new(sub));
+    if !sub.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        bail!("--ro-beneath: {} is not a path below a directory", sub.display());
+    }
+
+    let open = |path: &Path| -> Result<(OwnedFd, PathBuf)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let fd: OwnedFd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?
+            .into();
+        // Of what was opened, whatever the path leads to by now.
+        let place = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        Ok((fd, place))
+    };
+    let found = open(dir).and_then(|(top, place)| {
+        let owner = fstat(top.as_fd())?.st_uid;
+        if owner != uid {
+            bail!("it is owned by uid {owner}");
+        }
+        let (fd, found) = open(&dir.join(sub))?;
+        if !found.starts_with(&place) {
+            bail!("it leads to {}, which is elsewhere", found.display());
+        }
+        if no_links && found != place.join(sub) {
+            bail!("there is a symbolic link on the way");
+        }
+        Ok(fd)
+    });
+    match found {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) => {
+            warn!(
+                dir = %dir.display(),
+                sub = %sub.display(),
+                required_uid = uid,
+                error = %format!("{e:#}"),
+                "not granting a directory below another one"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The rule for one path, or `None` when `owner` says the path is no longer the

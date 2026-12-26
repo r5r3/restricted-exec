@@ -149,3 +149,56 @@ fn a_malformed_owner_is_refused_before_anything_runs() {
         assert!(shown(&out).contains("--owner"), "{bad:?}: {}", shown(&out));
     }
 }
+
+/// `cmd` with nothing but `sub` below `dir` to read.
+fn beneath(uid: u32, dir: &Path, sub: &str, more: &[&str], cmd: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(["--ro-beneath", &uid.to_string()])
+        .arg(dir)
+        .arg(sub)
+        .args(more)
+        .args(["--resolve-libs", "--"])
+        .args(cmd)
+        .env("LC_ALL", "C")
+        .output()
+        .expect("run restricted-exec")
+}
+
+#[test]
+fn only_the_directory_below_is_granted_and_only_if_it_is_below() {
+    if !landlock_enforced() {
+        return;
+    }
+    let (dir, elsewhere) = (Scratch::new("beneath"), Scratch::new("beneath-2"));
+    let at = |name: &str| dir.0.join(name);
+    std::fs::create_dir_all(at("a/b")).unwrap();
+    std::fs::write(at("a/b/file.txt"), SECRET).unwrap();
+    std::fs::write(at("a/above.txt"), SECRET).unwrap();
+    std::os::unix::fs::symlink(at("a/b"), at("inside")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere.0, at("outside")).unwrap();
+    let reads = |uid: u32, sub: &str, more: &[&str], file: &Path| {
+        let out = beneath(uid, &dir.0, sub, more, &["cat", file.to_str().unwrap()]);
+        let read = out.status.success();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).contains(SECRET), read, "{}", shown(&out));
+        assert!(read || shown(&out).contains("cat: "), "it was started: {}", shown(&out));
+        read
+    };
+    let mine = dir.uid();
+
+    assert!(reads(mine, "a/b", &[], &at("a/b/file.txt")));
+    assert!(!reads(mine, "a/b", &[], &at("a/above.txt")), "the directory above");
+    assert!(!reads(mine, "a/b", &[], &at("secret.txt")), "the top");
+    assert!(reads(mine, "", &[], &at("secret.txt")), "the top itself");
+    assert!(!reads(mine + 1, "a/b", &[], &at("a/b/file.txt")), "another owner");
+    assert!(!reads(mine, "gone", &[], &at("a/b/file.txt")));
+
+    assert!(reads(mine, "inside", &[], &at("inside/file.txt")));
+    assert!(!reads(mine, "inside", &["--beneath-no-links"], &at("inside/file.txt")));
+    assert!(reads(mine, "a/b", &["--beneath-no-links"], &at("a/b/file.txt")));
+    assert!(!reads(mine, "outside", &[], &at("outside/secret.txt")), "a link that leads out");
+
+    for bad in ["../x", "a/../..", "/etc"] {
+        let out = beneath(mine, &dir.0, bad, &[], &["true"]);
+        assert!(!out.status.success() && shown(&out).contains("--ro-beneath"), "{}", shown(&out));
+    }
+}
