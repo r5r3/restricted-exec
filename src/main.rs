@@ -115,6 +115,7 @@ enum LogLevel {
 )]
 struct Args {
     /// User name or numeric UID. If given, look up UID, GID, and supplemental groups and apply them.
+    /// Refused for root, under whatever name: any account with uid 0.
     #[arg(long)]
     user: Option<String>,
 
@@ -1052,22 +1053,39 @@ fn shebang_interpreter(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn resolve_user(spec: &str) -> Result<UserInfo> {
+    let (name, uid, gid) = if let Ok(uid) = spec.parse::<libc::uid_t>() {
+        let (name, gid) = passwd_by_uid(uid)?;
+        (name, uid, gid)
+    } else {
+        let name = CString::new(spec).context("username contains NUL byte")?;
+        let (uid, gid) = passwd_by_name(&name)?;
+        (name, uid, gid)
+    };
+    // The uid that was found, not the name: `0` and a second name of root's
+    // are root as well.
+    check_target_ids(uid, gid).with_context(|| format!("refusing --user {spec:?}"))?;
+
     // Require root if we want to change identity to someone else.
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
         bail!("--user requires running as root (current euid = {})", euid);
     }
 
-    if let Ok(uid) = spec.parse::<u32>() {
-        let (name, gid) = passwd_by_uid(uid as libc::uid_t)?;
-        let groups = supplementary_groups(&name, gid)?;
-        Ok(UserInfo { name, uid: uid as libc::uid_t, gid, groups })
-    } else {
-        let name = CString::new(spec).context("username contains NUL byte")?;
-        let (uid, gid) = passwd_by_name(&name)?;
-        let groups = supplementary_groups(&name, gid)?;
-        Ok(UserInfo { name, uid, gid, groups })
+    let groups = supplementary_groups(&name, gid)?;
+    Ok(UserInfo { name, uid, gid, groups })
+}
+
+/// Whether `--user` may switch to these ids: only if the command then no longer
+/// runs as root.
+fn check_target_ids(uid: libc::uid_t, gid: libc::gid_t) -> Result<()> {
+    if uid == 0 {
+        bail!("uid 0 is root, and --user is there to drop root's privileges");
     }
+    // setresuid(2) and setresgid(2) take -1 as "leave unchanged", and succeed.
+    if uid == libc::uid_t::MAX || gid == libc::gid_t::MAX {
+        bail!("uid {uid}, gid {gid}: the ID -1 would leave root's in place");
+    }
+    Ok(())
 }
 
 fn pw_buf_size() -> usize {
@@ -1517,6 +1535,17 @@ mod tests {
         assert_eq!(access_list(), AccessFs::ReadDir);
         let file_rights = AccessFs::from_file(ABI::V6);
         assert!((access_list() & file_rights).is_empty(), "no right a file rule could carry");
+    }
+
+    #[test]
+    fn a_user_whose_ids_would_leave_the_command_as_root_is_refused() {
+        assert!(check_target_ids(0, 0).is_err());
+        assert!(check_target_ids(0, 1000).is_err());
+        assert!(check_target_ids(libc::uid_t::MAX, 1000).is_err());
+        assert!(check_target_ids(1000, libc::gid_t::MAX).is_err());
+        assert!(check_target_ids(1, 1).is_ok());
+        // Root's group is not root: some accounts have it as their own.
+        assert!(check_target_ids(1000, 0).is_ok());
     }
 
     #[test]

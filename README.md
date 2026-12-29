@@ -46,7 +46,7 @@ restricted-exec [OPTIONS] -- COMMAND [ARGS]...
 
 ### Basic Restrictions
 
-- `--user USER`: Run as specified user (name or UID). When this option is used, restricted-exec performs NSS lookups to resolve the user's UID, GID, and supplementary groups, then drops privileges to that user after applying all security restrictions. Requires root privileges.
+- `--user USER`: Run as specified user (name or UID). When this option is used, restricted-exec performs NSS lookups to resolve the user's UID, GID, and supplementary groups, then drops privileges to that user after applying all security restrictions. Requires root privileges. Refused if the user is root, whatever its name: any account with uid 0.
 
 - `--ro PATH`: Allow read-only access to PATH. This grants Landlock ReadFile and ReadDir access rights, permitting the process to read file contents and directory listings but not modify anything.
 
