@@ -2,6 +2,11 @@
 name = "restricted-exec"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
+description = "Run a command with restricted access to files, network and system calls"
+license = "Apache-2.0"
+repository = "https://github.com/r5r3/restricted-exec"
+readme = "README.md"
 
 [[bin]]
 name = "restricted-exec"

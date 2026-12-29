@@ -1,26 +1,43 @@
 # restricted-exec
 
-A secure command execution wrapper that applies multiple security restrictions to launched executables using Linux security features including Landlock, seccomp, capabilities, and user namespace isolation.
-
----
-
-⚠️ **EARLY DEVELOPMENT WARNING** ⚠️
-
-This tool is in an **early development stage** and is **not ready for production use**. The API, behavior, security guarantees, and all aspects of the implementation may change significantly in future versions. Use only for testing and development purposes.
+Runs a command with fewer rights: as another user, with access only to the files
+and TCP ports you name, and without the system calls you block. It uses Landlock,
+seccomp and capabilities, needs no configuration file, and replaces itself with
+the command, so no extra process stays behind.
 
 ## Features
 
-- **Landlock filesystem sandboxing**: Restrict filesystem access to explicitly allowed paths
-- **Network restrictions**: Control TCP connect/bind operations by port
-- **Seccomp syscall filtering**: Block dangerous syscalls
-- **Capability dropping**: Remove Linux capabilities
-- **User privilege dropping**: Run as different user with proper group membership
-- **Automatic library resolution**: Detect and allowlist required shared libraries
-- **Abstract UNIX socket scoping**: Restrict abstract socket access (Landlock ABI v6+)
+- **File system**: access only to named paths, separately for listing, reading, writing and executing (Landlock)
+- **Checked paths**: a path is granted only if it belongs to a given user, or really is below a given directory
+- **Network**: TCP connect and bind by port (Landlock)
+- **Abstract UNIX sockets**: no connections to sockets outside the sandbox (Landlock)
+- **System calls**: block single calls or predefined lists (seccomp)
+- **Privileges**: switch to another user, drop capabilities, `no_new_privs` by default
+- **Shared libraries**: find and allow what the command needs
+
+## Requirements
+
+- Linux with Landlock enabled (`landlock` in `/sys/kernel/security/lsm`). It came
+  with kernel 5.13, and later kernels added more. Distributions may have
+  backported it to older kernels.
+
+  | Landlock ABI | Kernel | Needed for |
+  | --- | --- | --- |
+  | 1 | 5.13 | restricting files and directories |
+  | 2 | 5.19 | moving and linking files between directories |
+  | 3 | 6.2 | restricting truncation |
+  | 4 | 6.7 | `--net-*` |
+  | 5 | 6.10 | restricting `ioctl` on devices |
+  | 6 | 6.12 | `--scope-abstract-unix-socket` |
+
+  With an older ABI, what is missing is not enforced; see `--landlock-strict`.
+- Seccomp support in the kernel, for `--seccomp-filter`
+- Root, for `--user`. Everything else works as a normal user.
 
 ## Installation
 
-### From Source
+Building needs Rust 1.88 or later and the development files of libseccomp
+(`libseccomp-devel` or `libseccomp-dev`).
 
 ```bash
 git clone https://github.com/r5r3/restricted-exec.git
@@ -29,182 +46,183 @@ cargo build --release
 sudo cp target/release/restricted-exec /usr/local/bin/
 ```
 
-### Requirements
-
-- Linux kernel ≥ 5.13 (for full Landlock ABI v6 features)
-- Root privileges for user switching and capability operations
-- Landlock-enabled kernel (CONFIG_SECURITY_LANDLOCK=y)
-- Seccomp support
-
 ## Usage
 
 ```bash
 restricted-exec [OPTIONS] -- COMMAND [ARGS]...
 ```
 
-## Options
+**Landlock is switched on by the options for paths, libraries and the network.**
+Then *all* files are off limits except those you allow, also if you only gave a
+network option. The command itself is always allowed, and so is the interpreter
+of a script, but not the shared libraries: nearly every command needs
+`--default-libs` or `--resolve-libs` too. Without any of these options, files and
+network are not restricted.
 
-### Basic Restrictions
+Options that take a value can be repeated, except `--user` and `--log-level`.
 
-- `--user USER`: Run as specified user (name or UID). When this option is used, restricted-exec performs NSS lookups to resolve the user's UID, GID, and supplementary groups, then drops privileges to that user after applying all security restrictions. Requires root privileges. Refused if the user is root, whatever its name: any account with uid 0.
+### Files and directories
 
-- `--ro PATH`: Allow read-only access to PATH. This grants Landlock ReadFile and ReadDir access rights, permitting the process to read file contents and directory listings but not modify anything.
+A rule for a directory covers everything beneath it. The path must exist, and
+symbolic links are followed. Landlock only takes rights away: the usual file
+permissions still apply.
 
-- `--ro-beneath UID DIR SUB`: Like `--ro` for the directory `DIR/SUB`, but only if `DIR` is owned by `UID` and the directory found is really below `DIR`, whatever symbolic links were on the way. `SUB` itself may belong to anybody. Otherwise it is logged and nothing is granted. With `--beneath-no-links`, a symbolic link between the two is refused as well.
-- `--list DIR`: Allow listing directories beneath DIR, and nothing else. This grants only the Landlock ReadDir access right: the process can open and list every directory beneath DIR, but cannot read, write, create or execute any file there. Entries can still be stat'ed (owner, mode, size), since Landlock does not restrict `stat`. DIR must be a directory; a file is refused before anything runs. Suited to a browser that must see a tree without being able to read it.
+| Option | Allows |
+| --- | --- |
+| `--list DIR` | listing directories, but not reading any file. `DIR` must be a directory. |
+| `--ro PATH` | reading files and listing directories |
+| `--rox PATH` | the same, and executing |
+| `--rw PATH` | reading and listing, and writing, creating, renaming and deleting |
+| `--rwx PATH` | the same as `--rw`, and executing |
 
-- `--rox PATH`: Allow read+execute access to PATH. Grants ReadFile, ReadDir, and Execute access rights. Suitable for directories containing executables or libraries that need to be both read and executed.
+Owner, mode and size of a file can be read everywhere, even without a rule:
+Landlock does not restrict `stat`.
 
-- `--rw PATH`: Allow read+write access to PATH. Grants read access plus write permissions (WriteFile access right). Allows modifying files and creating new files in directories.
+- `--owner UID:PATH`: grant `PATH` only if it belongs to `UID`. This adds a
+  condition to a rule for the same path and grants nothing by itself. The owner is
+  checked on the opened directory the rule is made from, so it cannot be swapped
+  in between. If the owner is wrong, a warning is logged, this path is left out,
+  and the command still runs.
+- `--ro-beneath UID DIR SUB`: like `--ro` for `DIR/SUB`, but only if `DIR` belongs
+  to `UID` and the directory found is really below `DIR`, whatever symbolic links
+  were on the way. `SUB` itself may belong to anybody. Otherwise a warning is
+  logged and nothing is granted.
+- `--beneath-no-links`: with `--ro-beneath`, also refuse symbolic links between
+  `DIR` and `SUB`.
+- `--landlock-strict`: stop if the kernel cannot enforce everything that was
+  asked for. Without it, this is only a warning and the command runs with a weaker
+  sandbox. If Landlock is not available at all, the command never runs, with or
+  without this option. **Recommended for production.**
 
-- `--rwx PATH`: Allow read+write+execute access to PATH. Grants all filesystem access rights: ReadFile, ReadDir, WriteFile, and Execute. Provides full access to the specified path.
+### Shared libraries
 
-### Library Handling
+- `--default-libs`: allow reading and executing in `/lib`, `/lib64`, `/usr/lib`,
+  `/usr/lib64` and the same below `/usr/local`, and reading the configuration of
+  the dynamic loader. The simple choice.
+- `--resolve-libs`: allow only the libraries the command is linked to, as `ldd`
+  shows them. Libraries and modules loaded later are not found, so this is not
+  enough for Python, for example. **Only for commands you trust:** to find the
+  libraries, the command is started once with `LD_TRACE_LOADED_OBJECTS=1`, before
+  the sandbox is in place. A statically linked program ignores that variable and
+  really runs.
+- `--allow-nss`: allow reading what is needed to look up users, groups and hosts:
+  files such as `/etc/nsswitch.conf`, `/etc/passwd`, `/etc/group`, `/etc/hosts` and
+  `/etc/resolv.conf`, the caches of SSSD, and the `libnss_*` modules. The list
+  includes `/etc/shadow`, which file permissions normally still protect.
 
-- `--default-libs`: Allow access to common system library directories (/lib, /lib64, /usr/lib, /usr/lib64, etc.) and LD configuration files (/etc/ld.so.cache, /etc/ld.so.conf). This provides basic support for dynamically linked executables without explicit library resolution.
+### Network
 
-- `--resolve-libs`: Automatically detect and allowlist required shared libraries by running the command with LD_TRACE_LOADED_OBJECTS=1. This parses the dynamic loader output to identify all .so files needed by the executable and its dependencies, then adds them to the filesystem allowlist with read access.
+Only TCP is restricted. UDP, and with it most DNS queries, is not.
 
-- `--allow-nss`: Allow access to NSS (Name Service Switch) configuration files and modules. This includes /etc/nsswitch.conf, /etc/passwd, /etc/group, and other NSS-related files. Also allows libnss_* modules found in common library directories, enabling username/group lookups and other NSS operations.
+- `--net-allow-port PORT`: allow connections to this port, and no others
+- `--net-allow-bind PORT`: allow binding to this local port, and no others. Port 0
+  stands for a port chosen by the kernel.
+- `--net-deny-connect`: allow no connections, unless `--net-allow-port` is given too
+- `--net-deny-bind`: allow no binding, unless `--net-allow-bind` is given too
+- `--scope-abstract-unix-socket`: no connections to abstract UNIX sockets created
+  outside the sandbox. Sockets with a path are not affected.
 
-### Network Restrictions (Landlock ABI v4+)
+### User and privileges
 
-- `--net-allow-port PORT`: Allow outgoing TCP connections to the specified destination PORT. Repeatable to allow multiple ports. This creates Landlock rules that permit connect() syscalls to the specified ports while denying all others.
+- `--user USER`: run as this user, by name or UID, with their groups. The user must
+  exist in the user database. Root is refused under any name. The switch happens
+  first, so paths are looked up with the rights of that user. Environment
+  variables such as `HOME` are not changed.
+- `--drop-caps`: drop all capabilities. If run as root, this includes the bounding
+  set, so the command cannot get them back.
+- `--allow-new-privs`: let the command gain privileges through setuid programs or
+  file capabilities, as `fusermount3` needs. By default `no_new_privs` prevents
+  this. Ignored, with a warning, when Landlock is used.
 
-- `--net-allow-bind PORT`: Allow binding TCP sockets to the specified local PORT. Repeatable to allow multiple ports. Port 0 allows binding to the ephemeral port range (ip_local_port_range). This controls bind() syscall access.
+### System calls
 
-- `--net-deny-connect`: Deny all outgoing TCP connections by handling the ConnectTcp Landlock access right without adding any allow rules. This provides a complete network egress blockade.
+- `--seccomp-filter ITEM`: block a system call, or a list that starts with `@`.
+  Blocked calls fail with `EPERM`. Names unknown on this system are skipped
+  without a message, so check the spelling.
+- `--seccomp-allow ITEM`: take a call or list out of the blocked ones again. For
+  example, `--seccomp-filter @mount --seccomp-allow mount` blocks everything in
+  `@mount` except `mount`.
 
-- `--net-deny-bind`: Deny all TCP binding operations by handling the BindTcp Landlock access right without adding any allow rules. Prevents the process from creating listening sockets.
+| List | Blocks |
+| --- | --- |
+| `@default` | calls Docker blocks too: kernel modules, `mount`, `ptrace`, `bpf`, `reboot`, keyrings, setting the clock, and others |
+| `@mount` | mounting and unmounting, including the newer calls such as `move_mount`, and `unshare` and `setns` |
 
-- `--scope-abstract-unix-socket`: Scope abstract UNIX sockets to prevent connecting to abstract UNIX domain sockets created outside the Landlock domain. Requires Landlock ABI v6+. This restricts IPC communication to sockets created within the same sandbox.
+In both lists, `clone` is only blocked if it creates a namespace. `clone3` is then
+blocked altogether, because seccomp cannot see its flags. It fails with `ENOSYS`,
+so that programs fall back to `clone`; starting threads and processes still works.
+To allow it anyway, use `--seccomp-allow clone3`. In `@default`,
+`personality` is only blocked for values other than 0.
 
-### Security Features
+### Logging
 
-- `--drop-caps`: Drop all Linux capabilities from the process. This removes ambient, effective, permitted, and inheritable capabilities, and drops bounding set capabilities if CAP_SETPCAP is available. This prevents the process from performing privileged operations even if it later gains root privileges.
+- `--log-level LEVEL`: `warn` (default), `info` or `debug`. The environment
+  variable `RUST_LOG` takes precedence.
 
-- `--allow-new-privs`: Allow gaining new privileges via exec (disables no_new_privs). By default, restricted-exec sets no_new_privs=1 to prevent privilege escalation through setuid/setgid executables and file capabilities. Use this flag only when necessary for helpers like fusermount3 or sshfs.
-
-- `--log-level LEVEL`: Set log level (warn, info, debug). Controls the verbosity of restricted-exec's own logging. For more detailed control, you can also set the RUST_LOG environment variable.
-
-### Seccomp Filtering
-
-- `--seccomp-filter ITEM`: Block syscalls by name or use predefined lists (prefixed with @). This adds syscalls to the seccomp blocklist, causing them to return EPERM when called. Supports both individual syscall names (e.g., "mount") and predefined lists (e.g., "@default").
-
-- `--seccomp-allow ITEM`: Remove syscalls from the effective blocklist. This can be used to allow specific syscalls that would otherwise be blocked by a predefined list. For example, `--seccomp-filter @mount --seccomp-allow mount` would block all mount-related syscalls except the basic mount syscall.
-
-**Predefined syscall lists:**
-- `@default`: Docker-style "significant blocked syscalls" including dangerous operations like module loading, kernel symbol access, mount operations, ptrace, reboot, and other privileged operations. Also includes conditional rules for clone (namespace flags) and personality syscalls.
-
-- `@mount`: Mount-related syscalls including mount, umount, pivot_root, and the new mount API syscalls (open_tree, move_mount, etc.), plus namespace helpers like unshare and setns.
+Messages go to standard output, before the command starts.
 
 ## Examples
 
-### Basic Filesystem Restriction
-
 ```bash
-# Allow only /tmp read-write and execute a command
-restricted-exec --rw /tmp -- ls /tmp
-```
+# Write below /tmp and nowhere else
+restricted-exec --default-libs --rw /tmp -- touch /tmp/file
 
-### Listing Without Reading
-
-```bash
-# List /scratch and everything beneath it; `cat /scratch/any/file` is refused
+# List everything below /scratch, but read no file there
 restricted-exec --list /scratch --resolve-libs -- ls -l /scratch
+
+# Run as another user
+sudo restricted-exec --user nobody --drop-caps --default-libs --ro /etc -- ls /etc
+
+# Python needs more than the libraries it is linked to
+restricted-exec --default-libs -- /usr/bin/python3 -c "import sys; print(sys.version)"
+
+# A server on port 8080 that may only connect to HTTPS
+restricted-exec --default-libs --net-allow-bind 8080 --net-allow-port 443 -- ./my_server
+
+# Block system calls for mounting, without restricting files
+restricted-exec --seccomp-filter @mount -- bash
+
+# For production: refuse to run with a weaker sandbox
+restricted-exec --landlock-strict --default-libs --ro /srv/data -- ./my_server
 ```
 
-### Run as Different User
+## How it works
 
-```bash
-# Run as user 'nobody' with restricted filesystem access
-sudo restricted-exec --user nobody --ro /etc --rox /usr/bin -- ls /etc
-```
+1. Look up the user and the command. A command without `/` is searched in `PATH`.
+2. Switch to the user and drop capabilities.
+3. Set `no_new_privs`.
+4. Look up the paths and libraries, and switch on Landlock.
+5. Switch on the seccomp filter.
+6. Close all open files except standard input, output and error, and execute the
+   command.
 
-### Automatic Library Resolution
-
-```bash
-# Automatically detect required libraries for the command
-restricted-exec --resolve-libs -- /usr/bin/python3 -c "import sys; print(sys.version)"
-```
-
-### Network Restrictions
-
-```bash
-# Allow only HTTPS connections and specific bind port
-restricted-exec --net-allow-port 443 --net-allow-bind 8080 -- ./my_server
-```
-
-### Seccomp Filtering
-
-```bash
-# Block mount-related syscalls
-restricted-exec --seccomp-filter @mount -- bash -c "mount /dev/sda1 /mnt"
-```
-
-## Implementation Details
-
-### Library Resolution
-
-When `--resolve-libs` is used:
-1. The command is executed with `LD_TRACE_LOADED_OBJECTS=1`
-2. Output is parsed to extract shared library paths
-3. Libraries are added to the allowlist with read access
-4. Common library directories are also allowed
-
-### Shebang Handling
-
-Script interpreters are automatically detected and allowed when:
-1. The command is a script with `#!` shebang
-2. The interpreter path is absolute
-3. The interpreter is added to the allowlist
-
-### Path Normalization
-
-All paths are normalized:
-- Existing paths: canonicalized (symlinks resolved)
-- Non-existing paths: lexically cleaned (`.`, `..` removed)
-
-## Logging
-
-Use `--log-level` or set `RUST_LOG` environment variable:
-
-```bash
-# Debug logging
-RUST_LOG=debug restricted-exec --ro /tmp -- ls /tmp
-
-# Or use the flag
-restricted-exec --log-level debug --ro /tmp -- ls /tmp
-```
+The exit code is that of the command. If a step fails, the command does not run
+and the exit code is 1. Environment variables are passed on unchanged.
 
 ## Limitations
 
-- Requires Linux kernel ≥ 5.13 for full feature set
-- Landlock ABI v6 required for abstract UNIX socket scoping
-- Some features require root privileges
-- Seccomp rules may vary by architecture
-- Library resolution requires executable to support `LD_TRACE_LOADED_OBJECTS`
+- The seccomp lists name what is blocked; everything else stays allowed.
+- Landlock does not restrict everything: `stat`, `chmod`, `chown`, UDP and UNIX
+  sockets with a path are examples.
+- Memory, CPU time and the number of processes are not limited. Use cgroups or
+  systemd for that.
 
-## Building
+This is one layer of protection. Combine it with file permissions and a separate
+user, and test the options with your command before you rely on them.
+
+## Tests
 
 ```bash
-cargo build --release
+cargo test
 ```
+
+## Related projects
+
+- [Landrun](https://github.com/Zouuup/landrun): a similar tool that focuses on Landlock
+- [Landlock](https://landlock.io/)
+- [libseccomp](https://github.com/seccomp/libseccomp)
+- [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 
 ## License
 
-Apache-2.0
-
-## Security Considerations
-
-- Always test restrictions thoroughly before production use
-- Combine multiple security mechanisms for defense in depth
-- Monitor logs for partial enforcement warnings
-- Be aware that Landlock is a sandboxing mechanism, not a complete security solution
-
-## Related Projects
-
-- [Landrun](https://github.com/Zouuup/landrun): Very similar tool with focus only on landlock.
-- [Landlock LSM](https://landlock.io/)
-- [libseccomp](https://github.com/seccomp/libseccomp)
-- [Linux capabilities](https://man7.org/linux/man-pages/man7/capabilities.7.html)
+Apache-2.0, see [LICENSE.txt](LICENSE.txt).

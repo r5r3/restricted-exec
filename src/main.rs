@@ -1318,6 +1318,11 @@ fn have_cap_in_effective(cap: u32) -> Result<bool> {
 }
 
 fn drop_caps() -> Result<()> {
+    // The bounding set first: it needs CAP_SETPCAP, which is gone once the
+    // other sets are cleared. Left full, it would give root everything back at
+    // the exec under --allow-new-privs.
+    drop_bounding_set()?;
+
     // Clear ambient caps (best-effort; older kernels may ENOSYS).
     let rc = unsafe { libc::prctl(libc::PR_CAP_AMBIENT, libc::PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) };
     if rc != 0 {
@@ -1329,10 +1334,7 @@ fn drop_caps() -> Result<()> {
     }
 
     // Clear effective/permitted/inheritable sets for self.
-    clear_capsets().context("capset clear failed")?;
-
-    // Drop bounding-set caps (may skip if CAP_SETPCAP was just cleared above).
-    drop_bounding_set()
+    clear_capsets().context("capset clear failed")
 }
 
 fn drop_bounding_set() -> Result<()> {
@@ -1430,6 +1432,11 @@ fn install_seccomp_from_lists_and_names(
         blocked.remove(a);
     }
 
+    // clone3 can do all that clone can, so blocking one alone is no block.
+    if blocked.contains("clone") && !allowed.contains("clone3") {
+        blocked.insert("clone3".to_string());
+    }
+
     // Warn about allow items that don’t correspond to any known syscall on this platform.
     // (Lists are already validated in expand_seccomp_items.)
     for a in &allowed {
@@ -1449,6 +1456,9 @@ fn install_seccomp_from_lists_and_names(
         match name.as_str() {
             "clone" => install_clone_namespace_block(&mut filter, deny)
                 .context("failed to install clone namespace block")?,
+            "clone3" => {
+                install_clone3_block(&mut filter).context("failed to install clone3 block")?
+            }
             "personality" => install_personality_block(&mut filter, deny)
                 .context("failed to install personality block")?,
             other => {
@@ -1499,6 +1509,20 @@ fn install_clone_namespace_block(filter: &mut ScmpFilterContext, deny: ScmpActio
         );
     }
 
+    Ok(())
+}
+
+/// Refuse clone3 altogether, as Docker does: its flags are in memory, where
+/// seccomp cannot look. ENOSYS rather than EPERM, because that makes the C
+/// library fall back to clone, whose flags are checked.
+fn install_clone3_block(filter: &mut ScmpFilterContext) -> Result<()> {
+    // By number: an older libseccomp may not know the name.
+    let clone3 = ScmpSyscall::from(libc::SYS_clone3 as i32);
+    filter
+        .add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)
+        .context("seccomp add_rule(clone3) failed")?;
+
+    tracing::debug!(syscall = "clone3", "seccomp: blocked syscall (ENOSYS)");
     Ok(())
 }
 
